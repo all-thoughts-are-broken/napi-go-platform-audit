@@ -11,8 +11,8 @@ The reasoning and source references are in [LINUX-AUDIT.md](LINUX-AUDIT.md).
 | # | Reproduction | What it shows | Expected on any OS |
 |---|---|---|---|
 | 1 | `repro/1-float16.mjs` | `GetTypedArrayInfo` reports a `Float16Array`'s `Data` as half its real size | Node ≥ 24: bytes summed 124 instead of 258 |
-| 2 | `repro/2-hook-alias.mjs` | a stale `RemoveAsyncCleanupHook` handle silently cancels a live hook | control fires B, stale does not, both answer `ok` |
-| 3 | `repro/3-asyncwork-env.mjs` | deleting an `AsyncWork` after its environment was torn down | child dies: SIGSEGV / exit 139 on POSIX, `0xC0000005` on Windows |
+| 2 | `repro/2-hook-alias.mjs` | a stale `RemoveAsyncCleanupHook` handle silently cancels a live hook | control fires B, stale does not, both answer `ok`; the recycled address shows up on round 1 on glibc/macOS, on rounds 2-92 with the Windows LFH |
+| 3 | `repro/3-asyncwork-env.mjs` | deleting an `AsyncWork` after its environment was torn down | child dies: SIGSEGV / exit 139 on POSIX, `0xC0000028` (assertion in V8 global handles) on Windows |
 | 4 | `repro/4-scope-abort.mjs` | handle scope left open, or a mismatched close the binding refuses | child dies: SIGABRT on POSIX, exit 134 on Windows |
 
 ## Run it locally
@@ -29,7 +29,8 @@ On Windows build the two `.node` files with MinGW-w64 gcc (see `BUILD.md`);
 ## CI
 
 `.github/workflows/audit.yml` runs the matrix *Ubuntu / Windows / macOS* ×
-*Node 22 / 24 / 26*. Node 22 has no `Float16Array`, so it doubles as the control
+*Node 22 / 24 / 26*; the first run of it is summarised in the last section of
+`LINUX-AUDIT.md` (all 9 cells: upstream suite green, all four findings reproduced). Node 22 has no `Float16Array`, so it doubles as the control
 for reproduction 1. Each job appends its table and full evidence to the job
 summary and uploads the logs as an artifact; a crash in a reproduction is the
 result being recorded, not a failed step.

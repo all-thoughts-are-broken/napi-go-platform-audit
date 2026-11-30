@@ -174,15 +174,17 @@ BUG  panic path steady state: ...   bugs=1
 | # | 根因所在层 | Windows / macOS | 依据 |
 |---|---|---|---|
 | 1 | 纯 Go：`elementSize()` 的常量表 + 引擎的 `napi_get_typedarray_info`（`js_native_api_v8.cc:3379` 的 `IsFloat16Array()` 分支，无任何 `#ifdef`） | **会**。只取决于 Node 版本（有 `Float16Array` 的 ≥ 24），与 OS 无关 | 实测 Linux 24.10 / 26.13；映射代码无平台分支 |
-| 2 | 纯 Go：`asyncCleanupLive` 用**引擎裸指针**做 key；引擎侧 `napi_remove_async_cleanup_hook` = `delete handle`（同一份 `node_api.cc`）；地址复用是分配器行为 | **极可能**。作者自己在 Windows 上就量到过同一机制：`handle_token.go` 的表（`napi_ref` 28/64、scope 8/64 复用，退出码 `0xC0000374` 即 Windows 的堆破坏）——说明 Windows 的 CRT 堆同样会把刚释放的同尺寸块还回去 | 机制平台无关；具体块大小的复用率我没在 Windows 上测 |
-| 3 | 引擎：`delete work` → `~AsyncResource` 去释放**已销毁 isolate** 的 `v8::Global`（V8 的 GlobalHandles 表平台无关）。纯 C addon 在 Linux 上同样崩，说明这是引擎契约 | **会**，表现为 `0xC0000005`（access violation），而不是 SIGSEGV | gdb 回溯在引擎内部；`ref/ref.c` 对照 |
+| 2 | 纯 Go：`asyncCleanupLive` 用**引擎裸指针**做 key；引擎侧 `napi_remove_async_cleanup_hook` = `delete handle`（同一份 `node_api.cc`）；地址复用是分配器行为 | **会，已在 Windows 实测复现**：Windows LFH 对释放块做了随机化，所以不是第 1 轮就中——两次 CI 运行分别在第 2/4/92 轮和第 11/42/61 轮拿到复用；Linux/macOS（glibc / macOS malloc）第 1 轮就中。一旦复用，后果完全相同（`RemoveAsyncCleanupHook` 返回 `ok`，活着的 hook 再也不会跑） | 见下面的三平台实测表 |
+| 3 | 引擎：`delete work` → `~AsyncResource` 去释放**已销毁 isolate** 的 `v8::Global`（V8 的 GlobalHandles 表平台无关）。纯 C addon 在 Linux 上同样崩，说明这是引擎契约 | **会，已实测**。Windows 上不是 `0xC0000005` 而是 **`0xC0000028`（STATUS_ASSERTION_FAILURE）**：V8 的 global handle 表在已销毁的 isolate 上直接断言（DESIGN.md 把这个码归给「进入已删除的 CRITICAL_SECTION」，这里是同一类断言失败），随后进程死；POSIX 上是 SIGSEGV | gdb 回溯在引擎内部；`ref/ref.c` 对照；三平台 CI |
 | 4 | 引擎共享源码 `js_native_api_v8.h:94` 的 `CHECK_EQ(open_handle_scopes, ...)`；`CHECK` 在 release 里也编译（`util.h:181`，`ERROR_AND_ABORT`） | **会**。只是死法不同：非 Windows 走 `abort()`（SIGABRT / 134）；Windows 走 `_exit(node::ExitCode::kAbort)`，即 `_exit(134)`（`util.h:136`，注释原文 "Windows 8+ does not like abort() in Release mode"，`node_exit_code.h` 里 `V(Abort, 134)` 就是为了在 Windows 上归一化成 128+SIGABRT） | 源码引用 |
 | 附注 5 | `probe/run.mjs` 的 RSS 采样门槛 | 与平台无关（Windows 的 RSS 口径不同，可能更容易或更难触发），仍是误报 | — |
 
-也就是说，**唯一的平台差异是"怎么死"**：
+也就是说，**唯一的平台差异是「怎么死」和「多久撞上」**：
 
-- SIGSEGV（Bug 3）→ Windows 上 `0xC0000005`
-- SIGABRT 134（Bug 4）→ Windows 上 `_exit(134)`，退出码相同、无信号
+- Bug 1：三平台完全一样，只取决于 Node 版本
+- Bug 2：后果一样，但 Windows 的 LFH 会让它**晚很多**才发生（同一 commit 两次运行分别在第 2/4/92 轮和第 11/42/61 轮），Linux/macOS 第一次就中
+- Bug 3：POSIX 上 SIGSEGV；Windows 上 `0xC0000028`（assertion）——都是进程直接死，没有错误返回的机会
+- Bug 4：POSIX 上 `abort()` → SIGABRT；Windows 上 `_exit(ExitCode::Abort)` → 退出码同为 134
 - Go panic → JS 异常（两边一样）
 
 **在 Windows 上自行确认**（`repro/` 里同时给了不依赖 shell 的 `.mjs`，路径用 `fileURLToPath`，可以直接在 `cmd`/PowerShell` 里跑）：
@@ -197,6 +199,39 @@ node repro\4-scope-abort.mjs    :: 期望 node died: exit 134，assertion seen: 
 ```
 
 四个 `.mjs` 我都在 Linux 上跑过，结果与 `.sh` 版本完全一致，所以 Windows 上只应出现"退出码/信号"的差异，判定条件不变。
+
+---
+
+## 三平台 × 三 Node 版本实测（GitHub Actions）
+
+仓库：<https://github.com/all-thoughts-are-broken/napi-go-platform-audit>（公开）
+workflow：`.github/workflows/audit.yml`，9 格矩阵，push 自动触发。复现在**子进程**里跑，崩溃被当作"结果"记录，不会让 job 变红。
+
+每格先跑上游 79 项功能套件 —— **9 格全部 `ALL 79 CHECKS PASSED`**，这就是"现有覆盖抓不到这 4 条"的对照。随后四个复现的结果：
+
+| 平台 | Node | ① Float16Array | ② 陈旧 hook 句柄 | ③ AsyncWork 跨环境 | ④ 作用域残留 |
+|---|---|---|---|---|---|
+| ubuntu | 22 | 跳过（无 Float16Array） | 第 **1** 轮复用 → B 被取消 | SIGSEGV | SIGABRT ×2 |
+| ubuntu | 24 | **124 vs 258** | 第 1 轮 | SIGSEGV | SIGABRT ×2 |
+| ubuntu | 26 | **124 vs 258** | 第 1 轮 | SIGSEGV | SIGABRT ×2 |
+| macos | 22 | 跳过 | 第 1 轮 | SIGSEGV | SIGABRT ×2 |
+| macos | 24 | **124 vs 258** | 第 1 轮 | SIGSEGV | SIGABRT ×2 |
+| macos | 26 | **124 vs 258** | 第 1 轮 | SIGSEGV | SIGABRT ×2 |
+| windows | 22 | 跳过 | 第 **92** 轮（上一轮 61） | **0xC0000028** | exit 134 ×2 |
+| windows | 24 | **124 vs 258** | 第 **2** 轮（上一轮 11） | **0xC0000028** | exit 134 ×2 |
+| windows | 26 | **124 vs 258** | 第 **4** 轮（上一轮 42） | **0xC0000028** | exit 134 ×2 |
+
+两组轮数（2/4/92 与 11/42/61）来自同一 commit 的两次运行，差别只在 runner 的内存时序 —— 所以 Windows 上"单轮复现不出来"是 LFH 的随机化，不是机制不成立。每一格的 control 都确认了"正常注册的 hook 会在退出时跑"，stale 那格则确认它不跑。
+
+机器可读的原始证据在每格的 job summary 和 artifact（`repro-out.md`），例如 Windows · Node 26 那格：
+
+```
+| 2-hook-alias.mjs   | exit 0 | reused at round 4; stale remove: ok; hook B fired - control: yes, stale: no |
+| 3-asyncwork-env.mjs| exit 0 | exit status 3221225512 (0xc0000028)                                        |
+| 4-scope-abort.mjs  | exit 0 | leakScope: exit 134; wrongKindClose: exit 134                              |
+```
+
+复现脚本按实测结果修正过两次，都是脚本自身的问题、不影响结论：② 原先只试一轮，Windows 上不复用就"看不见"，现在循环寻找被回收的地址并报告轮数；同一处 control 原先把 hook 也删掉了，导致 Windows 上误报 `control: no`，现在 control 只注册不删除。
 
 ---
 
