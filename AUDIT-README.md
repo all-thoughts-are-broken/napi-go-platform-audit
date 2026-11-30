@@ -20,13 +20,17 @@ The reasoning and source references are in [LINUX-AUDIT.md](LINUX-AUDIT.md).
 ```sh
 go build -buildmode=c-shared -o example/goaddon.node ./example
 go build -buildmode=c-shared -o audit/audit.node ./audit     # probe addon
-node repro/run-all.mjs                                      # table + evidence
+node repro/run-all.mjs                                      # verdict table + evidence
 ```
 
 On Windows build the two `.node` files with MinGW-w64 gcc (see `BUILD.md`);
 `repro/*.mjs` need no shell and resolve their paths with `fileURLToPath`.
 
 ## CI
+
+Each reproduction ends with a machine-readable `RESULT` line and `run-all.mjs`
+turns it into a verdict, so the same command reads `BUG` against the unpatched
+binding and `PASS` against the patched one (`main` versus `fix/verified`).
 
 `.github/workflows/audit.yml` runs the matrix *Ubuntu / Windows / macOS* ×
 *Node 22 / 24 / 26*; the first run of it is summarised in the last section of
