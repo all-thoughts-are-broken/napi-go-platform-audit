@@ -23,10 +23,25 @@ const cases = [
     file: '2-hook-alias.mjs',
     what: 'a stale async-cleanup-hook handle cancels a live hook',
     note: (out) => {
-      const fired = /control\s+\{.*?\}\s*\[audit\] hook B fired/u.test(out);
-      const cancelled = /stale\s+\{[^}]*staleRemoveA[^}]*\}/u.test(out) &&
-        !/stale\s+\{.*?\}\s*\[audit\] hook B fired/u.test(out);
-      return `control fired B: ${fired}; stale cancelled B: ${cancelled}`;
+      const line = (p) => out.split('\n').find((l) => l.trim().startsWith(p)) ?? '';
+      const json = (l) => {
+        try {
+          return JSON.parse(/\{[^}]*\}/u.exec(l)?.[0] ?? '{}');
+        } catch {
+          return {};
+        }
+      };
+      const ctl = line('control:');
+      const stl = line('stale:');
+      const c = json(ctl);
+      const s = json(stl);
+      if (!s.rounds) return 'the repro did not report';
+      if (s.sameAddress === 'no') {
+        return `no address reuse in ${s.rounds} rounds -> dormant on this runner`;
+      }
+      const b = (l) => (/fired=B$/u.test(l.trim()) ? 'yes' : 'no');
+      return `reused at round ${s.reusedAtRound}; stale remove: ${s.staleRemoveA ?? '-'}; ` +
+        `hook B fired - control: ${b(ctl)}, stale: ${b(stl)}`;
     },
   },
   {

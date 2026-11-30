@@ -24,4 +24,5 @@ console.log((r.stdout || '').trim() || '(no output - the process died before pri
 const how = r.signal ? `signal ${r.signal}` : `exit status ${r.status}` +
   (r.status !== null && r.status > 128 ? ` (0x${(r.status >>> 0).toString(16)})` : '');
 console.log('node died with:', how);
-console.log('(expected: SIGSEGV / 139 on POSIX, 3221225477 / 0xC0000005 on Windows)');
+console.log('(expected: SIGSEGV / 139 on POSIX; on Windows 0xC0000028 (assertion) or 0xC0000005 -');
+console.log(' either way the process dies inside napi_delete_async_work)');

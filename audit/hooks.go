@@ -112,47 +112,71 @@ func hookAliasProbe(env napi.Env, info napi.CallbackInfo) napi.Value {
 
 func init() { entry.Export("hookAliasProbe", hookAliasProbe) }
 
-// hookRepro is the user-visible form of the aliasing bug:
+// hookRepro(mode, rounds) is the user-visible form of the aliasing bug.
 //
-//	control: add A, remove A, add B            → B runs at exit ("B ran")
-//	bug:     add A, remove A, add B, remove A  → B is silently cancelled
+//	control: add A, remove A, add B            → B runs at exit
+//	stale:   ... then remove A again (the stale value)
 //
-// Both halves are ordinary API use. The binding documents the second remove as
-// "a no-op error ... to call this twice", and it reports no error when the
-// engine happened to recycle the address — it cancels the *new* hook instead.
+// Whether that second remove hits B depends on the allocator handing the freed
+// block straight back on the next add. On glibc that happens on the first try;
+// other CRTs need more attempts, so the caller can ask for a search: the loop
+// adds and removes a pair until the engine returns an address it already gave
+// out, and only then does the stale remove.
 var reproFired string
 
 func hookRepro(env napi.Env, info napi.CallbackInfo) napi.Value {
 	cb, _ := napi.GetCbInfo(env, info)
 	mode, _ := napi.GetValueStringUtf8(env, cb.Args[0])
+	rounds := 1
+	if len(cb.Args) > 1 {
+		if n, err := napi.GetValueInt32(env, cb.Args[1]); err == nil && n > 1 {
+			rounds = int(n)
+		}
+	}
 	out, _ := napi.CreateObject(env)
 	reproFired = ""
 
-	a, err := napi.AddAsyncCleanupHook(env, func(napi.AsyncCleanupHookHandle) {
-		logf("hook A fired")
-		reproFired += "A "
-	})
-	if err != nil {
-		setStr(env, out, "addA", err.Error())
+	var stale napi.AsyncCleanupHookHandle
+	found := 0
+	for i := 1; i <= rounds; i++ {
+		a, err := napi.AddAsyncCleanupHook(env, func(napi.AsyncCleanupHookHandle) {
+			logf("hook A fired")
+			reproFired += "A "
+		})
+		if err != nil {
+			setStr(env, out, "addA", err.Error())
+			return out
+		}
+		if err := napi.RemoveAsyncCleanupHook(a); err != nil {
+			setStr(env, out, "removeA", err.Error())
+			return out
+		}
+		b, err := napi.AddAsyncCleanupHook(env, func(h napi.AsyncCleanupHookHandle) {
+			logf("hook B fired")
+			reproFired += "B "
+			napi.RemoveAsyncCleanupHook(h)
+		})
+		if err != nil {
+			setStr(env, out, "addB", err.Error())
+			return out
+		}
+		if a == b {
+			stale, found = a, i
+			break
+		}
+		// Different address: nothing to alias here, drop B and try again.
+		_ = napi.RemoveAsyncCleanupHook(b)
+	}
+	setNum(env, out, "rounds", float64(rounds))
+	if found == 0 {
+		setStr(env, out, "sameAddress", "no")
 		return out
 	}
-	setStr(env, out, "removeA", errStr(napi.RemoveAsyncCleanupHook(a)))
-
-	b, err := napi.AddAsyncCleanupHook(env, func(h napi.AsyncCleanupHookHandle) {
-		logf("hook B fired")
-		reproFired += "B "
-		napi.RemoveAsyncCleanupHook(h)
-	})
-	if err != nil {
-		setStr(env, out, "addB", err.Error())
-		return out
-	}
-	setStr(env, out, "sameAddress", map[bool]string{true: "yes", false: "no"}[a == b])
+	setStr(env, out, "sameAddress", "yes")
+	setNum(env, out, "reusedAtRound", float64(found))
 	if mode == "stale" {
-		setStr(env, out, "staleRemoveA", errStr(napi.RemoveAsyncCleanupHook(a)))
+		setStr(env, out, "staleRemoveA", errStr(napi.RemoveAsyncCleanupHook(stale)))
 	}
-	// Report what fires at exit from a goroutine, so the JS side can print it
-	// after the process has torn the environment down.
 	return out
 }
 
