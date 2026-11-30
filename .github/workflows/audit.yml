@@ -1,0 +1,109 @@
+name: platform audit
+
+# Runs the four reproductions of LINUX-AUDIT.md on Ubuntu, Windows and macOS,
+# against Node 22 (no Float16Array), 24 and 26 (Float16Array), and records what
+# happens in the job summary. Nothing here is meant to make the workflow fail:
+# a crash inside a reproduction is the *result*, so the repros run in child
+# processes and report their own exit status.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  repro:
+    name: ${{ matrix.os }} · Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: ["22", "24", "26"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # MinGW-w64 gcc is all a Windows addon needs (see BUILD.md).
+      - name: Windows toolchain
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          update: false
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Toolchain
+        shell: bash
+        run: |
+          go version
+          node --version
+          (uname -a || true)
+
+      - name: Build the addons (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          go build -buildmode=c-shared -o example/goaddon.node ./example
+          go build -buildmode=c-shared -o audit/audit.node ./audit
+
+      - name: Build the addons (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          go build -buildmode=c-shared -o example/goaddon.node ./example
+          go build -buildmode=c-shared -o audit/audit.node ./audit
+
+      # The upstream suite is expected to be green: it is the control that shows
+      # the four findings are outside its coverage.
+      - name: Upstream functional suite (baseline)
+        shell: bash
+        continue-on-error: true
+        run: node --expose-gc example/test.mjs 2>&1 | tail -6 | tee baseline.txt
+
+      - name: Reproductions
+        shell: bash
+        run: node repro/run-all.mjs | tee repro-out.md
+
+      - name: Job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### ${{ matrix.os }} · Node ${{ matrix.node }}"
+            echo
+            echo '#### Upstream suite (baseline)'
+            echo '```'
+            tail -3 baseline.txt 2>/dev/null || echo '(not run)'
+            echo '```'
+            echo
+            cat repro-out.md 2>/dev/null || echo '(repros did not run)'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: repro-${{ matrix.os }}-node${{ matrix.node }}
+          path: |
+            repro-out.md
+            baseline.txt
+          if-no-files-found: ignore

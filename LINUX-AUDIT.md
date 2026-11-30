@@ -1,0 +1,233 @@
+# napi-go Linux 审计报告
+
+- 仓库：`github.com/all-thoughts-are-broken/napi-go` @ `8b3c49c`（PR #1 合并后的 main）
+- 机器：Deepin 23 / kernel 6.6.63-amd64-desktop-hwe / x86_64（i3-3110M，4 线程，9.6 GB）
+- 工具链：Go 1.26.1 linux/amd64，gcc 12.3.0
+- Node.js：26.13.1（本机）+ 另外下载的 20.19.0 / 22.22.2 / 24.10.0（官方 linux-x64 tarball）
+- 复现脚本：`repro/1-float16.sh` … `repro/4-scope-abort.sh`（`audit/` 是本次审计用的临时 addon，`ref/ref.c` 是对照用的手写 C addon）
+
+---
+
+## 结论摘要
+
+| # | 问题 | 类型 | 版本 | 复现率 |
+|---|---|---|---|---|
+| 1 | `GetTypedArrayInfo` 把 `Float16Array` 的 `Data` 截成一半 | 静默返回错误数据 / 用户代码 panic | Node ≥ 24 | 100% |
+| 2 | `RemoveAsyncCleanupHook` 用回收地址的陈旧句柄，静默取消**另一个活着的** hook | 静默错误（文档承诺"只是报错"） | Node 20/22/24/26 | 100% |
+| 3 | 环境已销毁后再 `AsyncWork.Delete` → SIGSEGV | 进程崩溃 | Node 20/22/24/26 | 100%（5/5） |
+| 4 | 句柄作用域守卫只报错、进程仍在回调返回时 SIGABRT | 进程崩溃（错误无法挽救） | Node 20/22/24/26 | 100% |
+| 5 | （附注）`probe/run.mjs` 在 Node 24.10 上误报 `bugs=1` | 测试门槛抖动 | Node 24.10 | 2/2 次运行 |
+
+先说结论：**库的主干非常扎实**。79 项功能检查、18 项压力场景在 20/22/24/26 四个 Node 版本上全绿，`-race`、`cgocheck2`、V8 `--stress-compaction` 全绿，字符串/数字/BigInt 转换和 `DefineProperties` 语义与"JS 自身 / 手写 C addon"逐项对拍无差异（见文末"已验证无问题的部分"）。下面 4 个问题都在现有测试覆盖之外。
+
+---
+
+## Bug 1：`Float16Array` 的 `Data` 只有实际大小的一半（静默数据错误）
+
+**位置**
+
+- `napi/binary_data.go:187` — `Data: byteSlice(p, uint64(length)*elementSize(...))`
+- `napi/binary_data.go:194-207` — `elementSize()` 的 `switch` 没有 `napi_float16_array`，落到 `default: return 1`
+- `napi/types.go` — `TypedArrayType` 常量里同样没有 `Float16Array`（`include/node/js_native_api_types.h:124` 是有 `napi_float16_array` 的）
+
+**症状**
+
+Node ≥ 24 自带 `Float16Array`，`napi_get_typedarray_info` 会正确返回 `napi_float16_array = 11`，但绑定按"每元素 1 字节"算长度：4 个元素、8 字节的 `Float16Array`，`TypedArrayInfo.Data` 只有 4 字节。于是任何按文档"`Data` 恰好覆盖 `Length` 个元素"写的 Go 代码，都会**只读到一半数据**，或者直接越界 panic。
+
+用仓库自带的 `example` addon 就能看到（`typedArraySum` 遍历 `ta.Data` 累加字节）：
+
+```
+$ ./repro/1-float16.sh
+Float16Array bytes      : 0,60,0,64,0,66,0,68 (byteLength 8)
+typedArraySum(Float16)  : 124
+sum of all its bytes    : 258
+same data as Uint16Array: 258
+BUG: the view covers only 4 of 8 bytes
+```
+
+真正按元素读的代码更直接：一个读 f16 的 Go 回调（`audit/sumF16`）对 `new Float16Array([1,2,3,4])` 抛 `Error: runtime error: index out of range [4] with length 4`；哪怕只有一个元素 (`[1.5]`) 也会因为需要 2 字节只拿到 1 字节而 panic。
+
+**影响版本**：Node 24.10.0、26.13.1（有 `Float16Array` 的版本）。20/22 没有该类型，不受影响。
+
+**建议**：`elementSize` 补 `case Float16Array: return 2`，并补上 `Float16Array` 常量；更好的做法是让 `elementSize` 返回 `(size, ok)`，未知类型返回错误而不是静默按 1 字节处理 —— 这条 `default` 分支正是本次 bug 的温床。
+
+---
+
+## Bug 2：陈旧的 async cleanup hook 句柄会静默取消另一个活着的 hook
+
+**位置**
+
+- `napi/node_api.go:244` — `var asyncCleanupLive sync.Map // AsyncCleanupHookHandle -> unsafe.Pointer`
+- `napi/node_api.go:287-300` — `RemoveAsyncCleanupHook`
+- `napi/registry.go:339` — `napiGoAsyncCleanupHook`
+
+**症状**
+
+`asyncCleanupLive` 的 key 是引擎给的 `napi_async_cleanup_hook_handle` **裸指针**。引擎里 `napi_remove_async_cleanup_hook(handle)` 就是 `delete handle`（`src/node_api.cc`），而句柄析构函数会把它从环境的 cleanup 队列里摘掉。glibc 会把刚 `delete` 的这块小内存立刻还给下一次 `new`，于是：
+
+```
+add A → remove A → add B        // B 的 handle 地址 == A 的旧地址（几乎必然）
+remove A（陈旧值，但 == B）      // 绑定认为"活着"，转发给引擎 → 把 B 从队列里摘掉
+```
+
+`RemoveAsyncCleanupHook` 返回 **`ok`**（不是文档承诺的错误），B 的 Go 闭包也被 `freeBox` 释放，进程退出时 **B 永远不会跑**。
+
+```
+$ ./repro/2-hook-alias.sh
+control: {"removeA":"ok","sameAddress":"yes"} [audit] hook B fired
+stale:   {"removeA":"ok","sameAddress":"yes","staleRemoveA":"ok"}   ← B 没有 fire
+```
+
+- 地址复用不是偶发：第一次循环就命中；Node 20.19 / 22.22 / 24.10 / 26.13 上都是 `sameAddress:"yes"`。
+- 仓库自己的探针也测到了：`probe/run.mjs` 输出 `asyncHookProbe(3) 6x add/remove cycles {"reused":5,...}` —— 6 次里有 5 次地址被复用。
+
+**为什么算 bug**
+
+`node_api.go:284` 明确写着：「It is a no-op error — not a crash — to call this twice, or to call it for a handle this package never issued.」而实际行为是：不报错、并且**关掉了另一个毫不相干的 hook**（典型的后果是刷新/落盘/清理动作在退出时没执行）。这正是 `napi/handle_token.go` 为解决 `napi_ref`/`napi_deferred`/handle scope/async context 的"地址复用"而引入 token 的那一类失败，唯独 async cleanup hook 还留在裸指针上。
+
+顺带一提：`napiGoAsyncCleanupHook` 里 `loadBox(cArg)`（`registry.go:349`）发生在 `asyncCleanupBoxes.LoadAndDelete`（`:356`）认领之前，另一个 goroutine 恰好在这两步之间 `RemoveAsyncCleanupHook` 会把 box 释放掉，trampoline 就会读到已释放的 C 内存（小概率，但方向是 UAF 而不是报错）。
+
+**建议**：给 async cleanup hook 也发 token（用 Go 对象的地址做句柄，像其它 handle 族一样），`asyncCleanupLive` 改存 token；trampoline 先认领映射、再解 box。
+
+---
+
+## Bug 3：环境销毁后再 `AsyncWork.Delete` → 段错误
+
+**位置**：`napi/async.go:116-133`（`Delete` 的状态机只有 `idle/queued/done/deleted`，完全不知道"环境已经没了"）
+
+**症状**
+
+Worker 里创建的 async work 在 Worker 结束后（工作项本身早已完成，`state == asyncDone`，按状态机"合法"）再从主线程 `Delete`，绑定把陈旧的 `napi_async_work` 直接转给引擎：
+
+```
+$ ./repro/3-asyncwork-env.sh
+worker exited; deleting its async work from the main thread...
+node exit status: 139  (SIGSEGV)
+```
+
+gdb 回溯（Node 26.13）：
+
+```
+#0 v8::internal::GlobalHandles::NodeSpace<...>::Release(...)
+#1 node::AsyncResource::~AsyncResource()
+#2 uvimpl::Work::~Work()
+#3 napi_delete_async_work()
+```
+
+即 `delete work` 去释放一个属于**已经销毁的 worker isolate** 的 `v8::Global`。5/5 次复现；Node 20.19 / 22.22 / 24.10 / 26.13 全部段错误。
+
+**诚实的边界**：我另写了一个纯 C addon（`ref/ref.c` 的 `createWork`/`deleteWork`）做对照，**同样的顺序下纯 C 也段错误**，所以这是引擎层面的契约（async work 必须在其环境销毁前删除）。但：
+
+- README:70 的承诺是「Misuse returns errors, not crashes. Reference counts, deferreds, scopes, **async work** and threadsafe functions are tracked by the binding, so double-free-style mistakes surface as error values instead of segmentation faults.」
+- 同一类问题在 TSFN 上已经修过（commit `ea3880a`：拿到引擎的 finalize 通知后一律返回 `napi_closing`，绝不转发）。AsyncWork 没有对应的通知/判断，状态机于是把这条"环境已经替你清掉"的误用当合法操作转发出去。
+
+**建议**：`AsyncWork` 里记录创建它的环境（绑定已经有 `envRecord`/`liveEnvs` 这套机制），`Delete`/`Queue`/`Cancel` 发现该环境的记录已经消失（或传入的 `env` 不是创建者）时返回错误；或者在 `NewAsyncWork` 时注册一个 env cleanup hook 把工作项标记为 dead。两种做法都能把段错误变成返回值。
+
+---
+
+## Bug 4：句柄作用域的守卫只能报错，进程照样在回调返回时 abort
+
+**位置**：`napi/scope_ref.go:57/72/93`（`OpenHandleScope` / `CloseHandleScope` / `CloseEscapableHandleScope`）
+
+**症状**
+
+Node 在每次 addon 回调返回后会断言作用域计数没变（`js_native_api_v8.h:94`，`Assertion failed: (open_handle_scopes) == (open_handle_scopes_before)`），不满足就 `SIGABRT`。两种用法都能触发：
+
+```
+$ ./repro/4-scope-abort.sh
+--- leakScope
+  #  Assertion failed: (open_handle_scopes) == (open_handle_scopes_before)
+process died with status 134          ← 开了作用域没关
+
+--- wrongKindClose
+  #  Assertion failed: (open_handle_scopes) == (open_handle_scopes_before)
+process died with status 134          ← 绑定"按文档"拒绝了错配的关闭，作用域仍然开着
+```
+
+（`leakScope` 在 20.19 / 22.22 / 24.10 / 26.13 上都是 exit 134。）
+
+第二个用例才是真正扎心的地方：绑定用两套 token 集合区分 plain / escapable 作用域，`CloseEscapableHandleScope` 收到 plain 的 token 时**按设计**返回 `napi_invalid_arg`（DESIGN.md 引以为傲的一条），调用方拿到错误后无论怎么处理，回调一返回进程就 abort。也就是说这条"把崩溃变成错误"的守卫**没法被善用**。
+
+**建议**：trampoline 退出时（`recover` 之前）把该次回调里仍然开着的、由绑定记录在 `handleScopeTokens`/`escapableScopeTokens` 里的作用域关掉，并把"你有作用域没关"作为错误/告警返回；至少也要在文档里写明这条断言的存在。
+
+---
+
+## 附注 5：`probe/run.mjs` 在 Node 24.10.0 上误报 `bugs=1`
+
+`probe/run.mjs` 的 "panic path steady state" 用 20k 次 1KB panic 的 RSS 斜率做门槛（`GATE = 3MB`，跳过前 4 轮）。在 Node 24.10.0 上：
+
+```
+[BUG] panic path steady state  steady +3.7/2.7/-0.5MB vs jsThrow steady +0.0/0.0/0.0MB
+BUG  panic path steady state: ...   bugs=1
+```
+
+但我把它拆成 10 轮单独跑，增量是 `11.05, 4.09, 1.43, 1.71, 3.93, 2.51, -0.16, 0.54, -0.43, 0.44`（MB）——先爬坡后回落，是分配器/堆高水位，不是线性泄漏（线性泄漏每轮应约 19MB）。被抽样的第 5–7 轮恰好是尖峰。Node 20/22/26 只是运气好没抽到。CI 的 deep job 固定 Node 22 所以一直是绿的；换到 24 就会红。
+
+**建议**：门槛改成"最后 3 轮的最大值"之外再看趋势（例如要求 `sum(steady) > 0` 且每轮都超阈值），或把轮数从 7 提到 12。
+
+---
+
+## 这些问题在 Windows / macOS 上会发生吗
+
+结论：**四条都与平台无关，根因不在 Linux 专属的那套机制里**（ELF 符号解析、`-z nodelete`、`pin_other.go`、Go 的信号处理与 V8 trap handler 链路我都专门查过，都是干净的）。它们只是"这轮在 Linux 上被逼出来了"，代码本身是同一份 Go + 同一份 node C++ 源码。
+
+| # | 根因所在层 | Windows / macOS | 依据 |
+|---|---|---|---|
+| 1 | 纯 Go：`elementSize()` 的常量表 + 引擎的 `napi_get_typedarray_info`（`js_native_api_v8.cc:3379` 的 `IsFloat16Array()` 分支，无任何 `#ifdef`） | **会**。只取决于 Node 版本（有 `Float16Array` 的 ≥ 24），与 OS 无关 | 实测 Linux 24.10 / 26.13；映射代码无平台分支 |
+| 2 | 纯 Go：`asyncCleanupLive` 用**引擎裸指针**做 key；引擎侧 `napi_remove_async_cleanup_hook` = `delete handle`（同一份 `node_api.cc`）；地址复用是分配器行为 | **极可能**。作者自己在 Windows 上就量到过同一机制：`handle_token.go` 的表（`napi_ref` 28/64、scope 8/64 复用，退出码 `0xC0000374` 即 Windows 的堆破坏）——说明 Windows 的 CRT 堆同样会把刚释放的同尺寸块还回去 | 机制平台无关；具体块大小的复用率我没在 Windows 上测 |
+| 3 | 引擎：`delete work` → `~AsyncResource` 去释放**已销毁 isolate** 的 `v8::Global`（V8 的 GlobalHandles 表平台无关）。纯 C addon 在 Linux 上同样崩，说明这是引擎契约 | **会**，表现为 `0xC0000005`（access violation），而不是 SIGSEGV | gdb 回溯在引擎内部；`ref/ref.c` 对照 |
+| 4 | 引擎共享源码 `js_native_api_v8.h:94` 的 `CHECK_EQ(open_handle_scopes, ...)`；`CHECK` 在 release 里也编译（`util.h:181`，`ERROR_AND_ABORT`） | **会**。只是死法不同：非 Windows 走 `abort()`（SIGABRT / 134）；Windows 走 `_exit(node::ExitCode::kAbort)`，即 `_exit(134)`（`util.h:136`，注释原文 "Windows 8+ does not like abort() in Release mode"，`node_exit_code.h` 里 `V(Abort, 134)` 就是为了在 Windows 上归一化成 128+SIGABRT） | 源码引用 |
+| 附注 5 | `probe/run.mjs` 的 RSS 采样门槛 | 与平台无关（Windows 的 RSS 口径不同，可能更容易或更难触发），仍是误报 | — |
+
+也就是说，**唯一的平台差异是"怎么死"**：
+
+- SIGSEGV（Bug 3）→ Windows 上 `0xC0000005`
+- SIGABRT 134（Bug 4）→ Windows 上 `_exit(134)`，退出码相同、无信号
+- Go panic → JS 异常（两边一样）
+
+**在 Windows 上自行确认**（`repro/` 里同时给了不依赖 shell 的 `.mjs`，路径用 `fileURLToPath`，可以直接在 `cmd`/PowerShell` 里跑）：
+
+```bat
+go build -buildmode=c-shared -o example\goaddon.node .\example
+go build -buildmode=c-shared -o audit\audit.node .\audit
+node repro\1-float16.mjs        :: 期望 124 vs 258
+node repro\2-hook-alias.mjs     :: 期望 control 有 "hook B fired"，stale 没有
+node repro\3-asyncwork-env.mjs  :: 期望 node died with: exit status 3221225477 (0xc0000005)
+node repro\4-scope-abort.mjs    :: 期望 node died: exit 134，assertion seen: true
+```
+
+四个 `.mjs` 我都在 Linux 上跑过，结果与 `.sh` 版本完全一致，所以 Windows 上只应出现"退出码/信号"的差异，判定条件不变。
+
+---
+
+## 已验证无问题的部分（避免重复劳动）
+
+在同一台 Linux 机器、四个 Node 版本上跑过：
+
+- `go build -buildmode=c-shared` + `node --expose-gc example/test.mjs` → **79/79**（20.19.0 / 22.22.2 / 24.10.0 / 26.13.1）
+- `node --expose-gc stress/run_all.mjs` → **18/18**（同上四个版本）
+- `node --expose-gc probe/run.mjs` → `bugs=0`（20/22/26；24 见附注 5）
+- `node --expose-gc probe/edge.mjs` → `bugs=0`，9 条都是引擎本身的既定行为
+- `go test -race -count=20 ./napi/...`、`gofmt -l .`、`go vet ./...` → 全干净
+- 用 `GOEXPERIMENT=cgocheck2` 重建整个 addon 再跑 79 项 → 全过（没有非法的 cgo 指针传递）
+- V8 `--stress-compaction` 下跑 79 项 → 全过（GC 时机相关的 UAF 没被触发）
+- 转换函数**对拍**：UTF-8 / Latin-1 / UTF-16 读写（含孤立代理项、内嵌 NUL、非 BMP、5KB 长串）、`GetValueInt32/Uint32/Int64/Double/Bool`、BigInt 的 int64/uint64/words/sign，与 `Buffer.from(...)`、`charCodeAt`、`BigInt.asIntN` 逐项比对，0 处不一致
+- `DefineProperties` / `DefineClass` **对拍**（手写 C addon `ref/ref.c`）：method/value/accessor 的属性位、`Object.keys` 顺序、`fn.name`、冻结对象上的失败状态码、重复键名、`undefined` 目标、`wrap`/`unwrap`/`remove_wrap` 的状态码 → 全部一致
+- 同一进程里 4 份 addon 拷贝（4 个 Go runtime）交错调用 + 4 个 Worker 各加载不同拷贝 + terminate 后再用主线程的拷贝 → 无崩溃
+- Worker 反复创建/终止 60 轮（TSFN + async work + refs + class）→ 无崩溃，Go 堆稳定（~237 KB，无线增长）
+- 加载 addon 后 V8 的 wasm 越界陷阱处理器仍正常工作（SIGSEGV 链没被 Go runtime 破坏）
+- `NODELETE` 确实由 Go 链接器写进 ELF（`readelf -d` 的 `FLAGS_1: NODELETE`），所以 `pin_other.go` 的"ELF 不用管"成立；worker-only 加载也验证过
+- addon 里 144 个未定义符号与 `node` 导出的 `napi_*` 完全对得上（没有 Linux 上"未解析符号"的隐患）
+
+## 复现方法
+
+```sh
+cd /root/xxx/napi-audit
+./repro/1-float16.sh        # Bug 1
+./repro/2-hook-alias.sh     # Bug 2
+./repro/3-asyncwork-env.sh  # Bug 3（会打印 exit status: 139）
+./repro/4-scope-abort.sh    # Bug 4（两个用例各 abort 一次）
+```
+
+`audit/`（探测用 addon）和 `ref/`（手写 C 对照 addon）都随仓库留在同一目录，`go build -buildmode=c-shared -o audit/audit.node ./audit` 可重建；`ref/ref.node` 用
+`gcc -shared -fPIC -DNAPI_VERSION=8 -I include/node -o ref/ref.node ref/ref.c -Wl,--unresolved-symbols=ignore-all` 构建。
