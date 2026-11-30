@@ -1,9 +1,4 @@
-// Bug 2: a stale async-cleanup-hook handle silently cancels a live hook.
-//
-// Whether the stale value aliases the live hook depends on the allocator
-// handing the freed block straight back. glibc does it on the first try; other
-// CRTs may need many attempts, so the stale case searches for the reuse
-// (500 add/remove rounds) instead of assuming it happens immediately.
+// Finding 2: a stale async-cleanup-hook handle used to cancel a live hook.
 // Build first:  go build -buildmode=c-shared -o audit/audit.node ./audit
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
@@ -18,11 +13,30 @@ if (process.argv[2] === '--child') {
   console.log(JSON.stringify(a.hookRepro(mode, rounds)));
   // No process.exit(): let the environment tear down so the hooks really run.
 } else {
-  for (const [mode, rounds] of [['control', 1], ['stale', 500]]) {
+  const run = (mode, rounds) => {
     const r = spawnSync(process.execPath, [self, '--child', mode, String(rounds)], { encoding: 'utf8' });
-    const fired = /hook B fired/u.test(r.stderr ?? '') ? 'B' : '-';
-    console.log(`${mode}:`, (r.stdout ?? '').trim(), `fired=${fired}`);
-  }
-  console.log('control = add A, remove A, add B             -> B runs at exit');
-  console.log('stale   = ... then remove A again (stale)    -> B is cancelled, no error');
+    let info = {};
+    try {
+      info = JSON.parse((r.stdout ?? '').trim() || '{}');
+    } catch {
+      info = { parseError: (r.stdout ?? '').trim() };
+    }
+    return { info, fired: /hook B fired/u.test(r.stderr ?? '') };
+  };
+  const control = run('control', 1);
+  const stale = run('stale', 500);
+  console.log('control:', JSON.stringify(control.info), 'fired=B:', control.fired);
+  console.log('stale  :', JSON.stringify(stale.info), 'fired=B:', stale.fired);
+  console.log('control = one hook registered and kept  -> it runs at exit');
+  console.log('stale   = remove A, add B, remove A again; A is stale there');
+  console.log(stale.info.staleRemove === 'ok'
+    ? 'BUG: the stale removal answered ok and cancelled the live hook'
+    : 'OK: the stale removal was refused and the live hook still ran');
+  console.log('RESULT hook ' + JSON.stringify({
+    controlFired: control.fired,
+    staleFired: stale.fired,
+    staleRemove: stale.info.staleRemove ?? null,
+    sameAddress: stale.info.sameAddress ?? null,
+    aliasedAtRound: stale.info.aliasedAtRound ?? 0,
+  }));
 }

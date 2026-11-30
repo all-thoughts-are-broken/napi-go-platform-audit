@@ -124,6 +124,32 @@ func init() { entry.Export("hookAliasProbe", hookAliasProbe) }
 // out, and only then does the stale remove.
 var reproFired string
 
+// fixtureA and fixtureB are the two hooks the reproduction treats as
+// "an earlier hook" and "a later hook". They log when they run so the driver
+// can tell whether the live one survived.
+func fixtureA(napi.AsyncCleanupHookHandle) {
+	logf("hook A fired")
+	reproFired += "A "
+}
+
+func fixtureB(h napi.AsyncCleanupHookHandle) {
+	logf("hook B fired")
+	reproFired += "B "
+	napi.RemoveAsyncCleanupHook(h)
+}
+
+// hookRepro(mode, rounds) is the user-visible form of the aliasing bug.
+//
+//	control: register one hook and keep it — it must run at exit.
+//	stale:   remove a hook, register another, then remove the first one again.
+//
+// On a build whose handle is the engine's own pointer, that stale value only
+// names the live hook when the allocator recycled the address, so the stale
+// case searches for a recycled address first (glibc: round 1, Windows LFH:
+// rounds 2-92). When the handle is a token no address is ever recycled, so the
+// search finds nothing and the stale removal is made against a fresh pair —
+// which is exactly the path that must answer with an error and leave the live
+// hook alone.
 func hookRepro(env napi.Env, info napi.CallbackInfo) napi.Value {
 	cb, _ := napi.GetCbInfo(env, info)
 	mode, _ := napi.GetValueStringUtf8(env, cb.Args[0])
@@ -137,27 +163,18 @@ func hookRepro(env napi.Env, info napi.CallbackInfo) napi.Value {
 	reproFired = ""
 	setStr(env, out, "mode", mode)
 
-	// control: one ordinary hook, left registered. It has to run at exit.
 	if mode != "stale" {
-		if _, err := napi.AddAsyncCleanupHook(env, func(h napi.AsyncCleanupHookHandle) {
-			logf("hook B fired")
-			reproFired += "B "
-			napi.RemoveAsyncCleanupHook(h)
-		}); err != nil {
+		if _, err := napi.AddAsyncCleanupHook(env, fixtureB); err != nil {
 			setStr(env, out, "addB", err.Error())
 		}
 		return out
 	}
 
-	// stale: add A, remove A, add B until the engine recycles A's address,
-	// then remove A again — the stale value now names B.
+	// Phase 1: look for an address the engine hands back.
 	var stale napi.AsyncCleanupHookHandle
-	found := 0
+	aliased := 0
 	for i := 1; i <= rounds; i++ {
-		a, err := napi.AddAsyncCleanupHook(env, func(napi.AsyncCleanupHookHandle) {
-			logf("hook A fired")
-			reproFired += "A "
-		})
+		a, err := napi.AddAsyncCleanupHook(env, fixtureA)
 		if err != nil {
 			setStr(env, out, "addA", err.Error())
 			return out
@@ -166,29 +183,41 @@ func hookRepro(env napi.Env, info napi.CallbackInfo) napi.Value {
 			setStr(env, out, "removeA", err.Error())
 			return out
 		}
-		b, err := napi.AddAsyncCleanupHook(env, func(h napi.AsyncCleanupHookHandle) {
-			logf("hook B fired")
-			reproFired += "B "
-			napi.RemoveAsyncCleanupHook(h)
-		})
+		b, err := napi.AddAsyncCleanupHook(env, fixtureB)
 		if err != nil {
 			setStr(env, out, "addB", err.Error())
 			return out
 		}
 		if a == b {
-			stale, found = a, i
+			stale, aliased = a, i
 			break
 		}
 		_ = napi.RemoveAsyncCleanupHook(b) // different address: try again
 	}
-	setNum(env, out, "rounds", float64(rounds))
-	if found == 0 {
+	setNum(env, out, "searchedRounds", float64(rounds))
+
+	if aliased > 0 {
+		setNum(env, out, "aliasedAtRound", float64(aliased))
+		setStr(env, out, "sameAddress", "yes")
+	} else {
+		// Phase 2: no recycling (or handles are tokens). Fresh pair, B kept.
+		a, err := napi.AddAsyncCleanupHook(env, fixtureA)
+		if err != nil {
+			setStr(env, out, "addA", err.Error())
+			return out
+		}
+		if err := napi.RemoveAsyncCleanupHook(a); err != nil {
+			setStr(env, out, "removeA", err.Error())
+			return out
+		}
+		if _, err := napi.AddAsyncCleanupHook(env, fixtureB); err != nil {
+			setStr(env, out, "addB", err.Error())
+			return out
+		}
+		stale = a
 		setStr(env, out, "sameAddress", "no")
-		return out
 	}
-	setStr(env, out, "sameAddress", "yes")
-	setNum(env, out, "reusedAtRound", float64(found))
-	setStr(env, out, "staleRemoveA", errStr(napi.RemoveAsyncCleanupHook(stale)))
+	setStr(env, out, "staleRemove", errStr(napi.RemoveAsyncCleanupHook(stale)))
 	return out
 }
 
