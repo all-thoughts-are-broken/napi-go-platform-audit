@@ -135,7 +135,22 @@ func hookRepro(env napi.Env, info napi.CallbackInfo) napi.Value {
 	}
 	out, _ := napi.CreateObject(env)
 	reproFired = ""
+	setStr(env, out, "mode", mode)
 
+	// control: one ordinary hook, left registered. It has to run at exit.
+	if mode != "stale" {
+		if _, err := napi.AddAsyncCleanupHook(env, func(h napi.AsyncCleanupHookHandle) {
+			logf("hook B fired")
+			reproFired += "B "
+			napi.RemoveAsyncCleanupHook(h)
+		}); err != nil {
+			setStr(env, out, "addB", err.Error())
+		}
+		return out
+	}
+
+	// stale: add A, remove A, add B until the engine recycles A's address,
+	// then remove A again — the stale value now names B.
 	var stale napi.AsyncCleanupHookHandle
 	found := 0
 	for i := 1; i <= rounds; i++ {
@@ -164,8 +179,7 @@ func hookRepro(env napi.Env, info napi.CallbackInfo) napi.Value {
 			stale, found = a, i
 			break
 		}
-		// Different address: nothing to alias here, drop B and try again.
-		_ = napi.RemoveAsyncCleanupHook(b)
+		_ = napi.RemoveAsyncCleanupHook(b) // different address: try again
 	}
 	setNum(env, out, "rounds", float64(rounds))
 	if found == 0 {
@@ -174,9 +188,7 @@ func hookRepro(env napi.Env, info napi.CallbackInfo) napi.Value {
 	}
 	setStr(env, out, "sameAddress", "yes")
 	setNum(env, out, "reusedAtRound", float64(found))
-	if mode == "stale" {
-		setStr(env, out, "staleRemoveA", errStr(napi.RemoveAsyncCleanupHook(stale)))
-	}
+	setStr(env, out, "staleRemoveA", errStr(napi.RemoveAsyncCleanupHook(stale)))
 	return out
 }
 
