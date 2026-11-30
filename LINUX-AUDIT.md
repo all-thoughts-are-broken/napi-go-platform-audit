@@ -276,6 +276,73 @@ RESULT scope {"leakScope":{"died":false,"how":"exit 0","assertion":false}, ...}
 
 ---
 
+## Go 并发 / 多线程实测
+
+这一节回答一个和前面四条不同的问题：**把 Go 塞进 Node 之后，Go 的多线程/调度会不会出问题。**
+探针在 `audit/threads.go`（`threadStats`、`goStorm`、`asyncFlood`、`goSpin`、`goSpinYield`），
+数据全部在本机（Deepin 23，4 线程 CPU，Node 26.13，Go 1.26）测得。
+
+**结论先说：没有 goroutine / 线程泄漏，没有死锁，没有丢消息；唯一真实的问题是 CPU 密集 goroutine 造成的长尾延迟。**
+
+### 1. goroutine 与线程计数
+
+`threadStats` 报 `runtime.NumGoroutine()`、`/proc/self/task` 的线程数、`runtime.NumCgoCall()`。
+
+| 场景 | goroutines | 线程 |
+|---|---|---|
+| 启动后 | 1 | 13 |
+| 3 轮 ×（200 goroutine 的 TSFN storm + 400 并发 async work + 8 个 worker 各 50 goroutine） | 1 → 5，之后每轮恒定 | 13 → 21，之后恒定 |
+| 同上，`GOMAXPROCS=1` | 1 → 5，恒定 | 12 → 16，恒定 |
+| 32 个 worker 同时（每个 storm + async work） | 19 → 24 | 1 → 5 |
+
+也就是说：并发一上来 goroutine 和线程各涨一波（Go 的 M、libuv 池线程），**然后平掉，不随轮数增长**；worker 反复创建/终止也没有留下线程。
+
+### 2. 死锁探测：`GOMAXPROCS=1`
+
+单 P 是最容易暴露锁序/忙等问题的地方，整套跑下来全过：
+
+- `GOMAXPROCS=1 node --expose-gc example/test.mjs` → **79/79**
+- `GOMAXPROCS=1 node --expose-gc stress/run_all.mjs` → **18/18**
+- `GOMAXPROCS=1 node --expose-gc probe/run.mjs` → **bugs=0**
+
+### 3. 唤醒与不丢消息
+
+- 队列容量 1、50 个 goroutine 阻塞在 `Call(Blocking)`，然后 `Release(Abort)`：**50/50 全部**返回 `napi_closing`，0 个卡死。引擎自己只会唤醒一个（`DESIGN.md` 的 `Signal` vs `Broadcast`），其余靠绑定在 Go 里等。
+- 200 个 goroutine × 50 次 `NonBlocking` 调用：`GOMAXPROCS=1` 下 **10000/10000 全部 dispatch**，`rejected=0`。
+
+### 4. 长尾延迟（唯一的问题）
+
+测量方式：JS 线程在一个 1.2s 窗口里连续调用一个极小的 addon 函数（`spinReport`，返回一个对象），用 `process.hrtime.bigint()` 记录每一次的往返耗时，取 p50/p99/max；后台同时跑不同数量的 CPU 密集 goroutine。
+
+| 后台负载 | p50 | p99 | max |
+|---|---|---|---|
+| 无 | 3.7–6.2 µs | 9–16 µs | 0.3–2.5 ms |
+| 另一个线程跑 **JavaScript** 忙循环（对照） | 6.4 µs | 12 µs | **4.6 ms** |
+| 4 个 Go 紧循环 goroutine（= CPU 核数） | 6.2 µs | 9.6 µs | 14–24 ms |
+| 40 个 | 6.3 µs | 12–14 µs | **196–248 ms** |
+| 200 个，`GOMAXPROCS=4` | 6.2 µs | 15 µs | **317 ms** |
+| 200 个，`GOMAXPROCS=1` | 4.1 µs | 10 µs | **4.17 s** |
+| 40 个，但每 5000 次迭代 `runtime.Gosched()` | 6.2 µs | 28 µs | **10.9 ms** |
+
+机理：cgo 回调进入 Go 要先拿到一个 P。CPU 密集 goroutine 把 P 全占住时，回调的 goroutine 只能排到 run queue 后面，等待时间约 **（可运行 goroutine 数 / GOMAXPROCS）× 抢占粒度（~10ms）**。对照实验说明这不是「CPU 被占满」的普遍现象——同样占满一个核的 JS 忙循环只造成 4.6ms 尾巴——而是 Go 调度器把回调路径和用户 goroutine 放进同一个队列的结果。
+
+这**不是绑定的缺陷**：p50 完全不变、返回值正确、没有消息丢失。但它是一个操作层面的坑：**在 goroutine 里做重计算，会让每次 JS→Go 调用出现几百毫秒的偶发延迟；`GOMAXPROCS=1` 时能到秒级。**
+
+可操作的三条缓解，都实测过：
+
+1. CPU 密集循环里定期 `runtime.Gosched()`：196ms → **10.9ms**
+2. 给 `GOMAXPROCS` 留余量：4 → 8 把 40 goroutine 的尾巴从 248ms 压到 149ms
+3. 重计算挪出这个进程（子进程 / worker 的独立 runtime），别和回调路径抢 P
+
+### 5. 新增的并发回归测试
+
+`napi/handle_token_test.go` 里加了两个（`-race -count=5` 通过），本地已改好、还没提交：
+
+- `TestScopeStackIsRaceFree`：8 个 goroutine 并发 push/pop，另一个 goroutine 扮演回调边界持续 `takeScopeAbove`，最后断言作用域栈回到 0
+- `TestAsyncWorkRefusesADeadEnvironment`：把环境记录塞进 `liveEnvs` 再摘掉，断言 `usableIn` 由 nil 变成 `napi_invalid_arg`
+
+---
+
 ## 已验证无问题的部分（避免重复劳动）
 
 在同一台 Linux 机器、四个 Node 版本上跑过：
