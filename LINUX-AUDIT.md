@@ -235,6 +235,47 @@ workflow：`.github/workflows/audit.yml`，9 格矩阵，push 自动触发。复
 
 ---
 
+## 修复与验证
+
+四条都已修好，改动在两个 PR 里（**都没有动 `main`**，等你看过再合）：
+
+- **napi-go#2** — <https://github.com/all-thoughts-are-broken/napi-go/pull/2>：`napi/` 下四个补丁 + CHANGELOG + 一个 `elementSize` 的单元测试
+- **napi-go-platform-audit#1** — <https://github.com/all-thoughts-are-broken/napi-go-platform-audit/pull/1>：同一份修复 + 改造后的复现（输出 `RESULT` 行和 verdict）
+
+| # | 改法 |
+|---|---|
+| ① | `elementSize` 补 `Float16Array → 2`，并改成 `(size, ok)`；未知类型返回错误而不是猜 1 字节（那个猜测正是截断的来源） |
+| ② | async cleanup hook 的 caller handle 改成 token（`newTokenSet`，与 `refTokens` 同一套）；token 随 box 传给用户闭包，所以「已删除」是判定出来的，不再交给分配器 |
+| ③ | `AsyncWork` 记录创建它的环境和该环境的 `envRecord`；`Delete`/`Queue`/`Cancel` 在环境已关闭时返回 `napi_invalid_arg` |
+| ④ | 各回调 trampoline 记录进入时的作用域深度，退出时把本次回调残留的作用域按 LIFO 关掉并在 stderr 说明；Node 的 `CHECK_EQ` 因此不会再触发 |
+
+**验证结果**
+
+- 本机（Node 20.19 / 22.22 / 24.10 / 26.13）：`gofmt -l` 空、`go vet` 干净、`go test -race -count=3` 通过、79/79 功能、18/18 压力、两个探针套件 `bugs=0`、`GOEXPERIMENT=cgocheck2` 构建也过 79/79
+- napi-go#2 的 CI：**14/14 全绿**（lint + ubuntu/macos/windows × Node 18/20/22/24 功能套件 + ubuntu Node 22 的 stress/probe）
+- 审计仓库 PR 的 9 格矩阵：**9/9 全绿，每格 `## verdict: all fixed`**；同一批复现在 `main`（未修）上仍是 **4/4 BUG**
+
+Windows · Node 26 那格的原始证据（修复后）：
+
+```
+| 1-float16.mjs       | PASS |    | 3-asyncwork-env.mjs | PASS |
+| 2-hook-alias.mjs    | PASS |    | 4-scope-abort.mjs   | PASS |
+
+RESULT hook {"controlFired":true,"staleFired":true,
+             "staleRemove":"node-api: napi_invalid_arg: async cleanup hook handle is not live ...",
+             "sameAddress":"no","aliasedAtRound":0}
+RESULT asyncwork {"died":false,"how":"exit 0",
+                  "delete":"node-api: napi_invalid_arg: async work (delete) outlived its environment ..."}
+RESULT scope {"leakScope":{"died":false,"how":"exit 0","assertion":false}, ...}
+```
+
+两点需要你拍板的取舍：
+
+- **③ 在环境正在关闭时拒绝了 `Delete`**，所以那个 box 会留在 Go 堆里直到进程结束。环境本身正在消亡，我选择泄漏而不是冒险转发；如果你更希望在关闭阶段仍然尝试删除，需要另找一个「环境已彻底销毁」的信号（现在用的是 `envShuttingDown` 就把记录摘掉的时机，比 isolate 真正析构更早，是偏保守的选择）。
+- **④ 是唯一的行为变化**：以前「忘关作用域」会让进程 abort，现在由绑定代关并在 stderr 打一行。作用域里的值在回调返回后本来就是死的，所以不会让原本能跑的代码失效。
+
+---
+
 ## 已验证无问题的部分（避免重复劳动）
 
 在同一台 Linux 机器、四个 Node 版本上跑过：

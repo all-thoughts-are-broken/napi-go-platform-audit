@@ -526,7 +526,7 @@ func sumF16(env napi.Env, info napi.CallbackInfo) napi.Value {
 		napi.ThrowError(env, "AUDIT", err.Error())
 		return nil
 	}
-	if ti.Type != napi.TypedArrayType(11) { // no Go constant for napi_float16_array
+	if ti.Type != napi.Float16Array {
 		napi.ThrowTypeError(env, "", "expected a Float16Array")
 		return nil
 	}
